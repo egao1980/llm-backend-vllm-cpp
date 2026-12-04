@@ -16,29 +16,65 @@
 (defclass vllm-cpp-backend (llm-backend)
   ((model-path :initarg :model-path :accessor vllm-cpp-model-path :initform nil)
    (device :initarg :device :accessor vllm-cpp-device :initform :auto)
-   (engine :initarg :engine :accessor vllm-cpp-engine :initform nil)))
+   (engine :initarg :engine :accessor vllm-cpp-engine :initform nil)
+   (load-options :initarg :load-options :accessor vllm-cpp-load-options :initform '()
+                 :documentation "Keyword arguments for VLLM-CPP:LOAD-ENGINE besides
+:MODEL-PATH and :DEVICE (:max-model-len, :num-blocks, :tool-parser, ...).")
+   (lock :initform (bt:make-recursive-lock "vllm-cpp-backend") :reader %backend-lock
+         :documentation "One call at a time: loading, chat, embedding and closing.")))
 
-(defun make-vllm-cpp-backend (&key model-path device engine)
+(defmacro %with-engine-lock ((backend) &body body)
+  `(bt:with-recursive-lock-held ((%backend-lock ,backend)) ,@body))
+
+(defun make-vllm-cpp-backend (&key model-path device engine
+                                max-model-len max-num-seqs num-blocks block-size
+                                kv-cache-memory-bytes kv-cache-dtype
+                                enable-prefix-caching max-num-batched-tokens
+                                tool-parser reasoning-parser tokenizer-config-path
+                                gpu-memory-utilization)
+  "A backend over a vllm.cpp engine, loaded on first use. The keys after
+ENGINE go to VLLM-CPP:LOAD-ENGINE as given (NIL: the engine's default). A
+MAX-MODEL-LEN beyond 8192 tokens needs the KV pool sized: NUM-BLOCKS or
+KV-CACHE-MEMORY-BYTES."
   (make-instance 'vllm-cpp-backend
                  :model-path (or model-path (%env "VLLM_MODEL_PATH")
                                  (%env "VLLM_CPP_MODEL"))
                  :device (or device (vllm-cpp:default-device))
-                 :engine engine))
+                 :engine engine
+                 :load-options
+                 (loop for (k v) on (list :max-model-len max-model-len
+                                          :max-num-seqs max-num-seqs
+                                          :num-blocks num-blocks
+                                          :block-size block-size
+                                          :kv-cache-memory-bytes kv-cache-memory-bytes
+                                          :kv-cache-dtype kv-cache-dtype
+                                          :enable-prefix-caching enable-prefix-caching
+                                          :max-num-batched-tokens max-num-batched-tokens
+                                          :tool-parser tool-parser
+                                          :reasoning-parser reasoning-parser
+                                          :tokenizer-config-path tokenizer-config-path
+                                          :gpu-memory-utilization gpu-memory-utilization)
+                       by #'cddr
+                       when v append (list k v))))
 
 (defun use-vllm-cpp-backend (&rest args &key &allow-other-keys)
   (setf *llm-backend* (apply #'make-vllm-cpp-backend args)))
 
 (defun close-vllm-cpp-backend (backend)
-  (when (vllm-cpp-engine backend)
-    (vllm-cpp:free-engine (vllm-cpp-engine backend))
+  (%with-engine-lock (backend)
+    (when (vllm-cpp:vllm-engine-p (vllm-cpp-engine backend))
+      (vllm-cpp:free-engine (vllm-cpp-engine backend)))
     (setf (vllm-cpp-engine backend) nil))
   backend)
 
 (defun ensure-vllm-cpp-engine (backend)
-  (or (vllm-cpp-engine backend)
-      (setf (vllm-cpp-engine backend)
-            (vllm-cpp:load-engine :model-path (vllm-cpp-model-path backend)
-                                  :device (vllm-cpp-device backend)))))
+  (%with-engine-lock (backend)
+    (or (vllm-cpp-engine backend)
+        (setf (vllm-cpp-engine backend)
+              (apply #'vllm-cpp:load-engine
+                     :model-path (vllm-cpp-model-path backend)
+                     :device (vllm-cpp-device backend)
+                     (vllm-cpp-load-options backend))))))
 
 (defmethod backend-model ((backend vllm-cpp-backend))
   (or (vllm-cpp-model-path backend)
@@ -85,13 +121,40 @@
     (llm-thinking-part nil)
     (llm-part nil)))
 
+(defvar *tool-call-counter* 0)
+
+(defun %fresh-tool-call-id ()
+  (format nil "call_~36r~36r" (get-universal-time)
+          (setf *tool-call-counter* (mod (1+ *tool-call-counter*) 1679616))))
+
 (defun %wire-tool-call (part)
-  (%ht "id" (or (llm-tool-call-part-id part) "call_0")
+  (%ht "id" (or (llm-tool-call-part-id part) (%fresh-tool-call-id))
        "type" "function"
        "function" (%ht "name" (llm-tool-call-part-name part)
                        "arguments"
                        (let ((a (llm-tool-call-part-arguments part)))
                          (if (stringp a) a (stack-json:encode a))))))
+
+(defun %wire-turns (turn)
+  "TURN's wire messages: one per tool result for a :tool turn, else one."
+  (let ((turn (coerce-turn turn)))
+    (if (eq (llm-turn-role turn) :tool)
+        (let ((results (remove-if-not #'llm-tool-result-part-p (llm-turn-parts turn))))
+          (if results
+              (mapcar (lambda (r)
+                        (%ht "role" "tool"
+                             "tool_call_id" (llm-tool-result-part-id r)
+                             "name" (llm-tool-result-part-name r)
+                             "content" (%tool-result-text r)))
+                      results)
+              (list (%wire-turn turn))))
+        (list (%wire-turn turn)))))
+
+(defun %tool-result-text (r)
+  (let ((c (llm-tool-result-part-content r)))
+    (cond ((null c) "")
+          ((stringp c) c)
+          (t (stack-json:encode c)))))
 
 (defun %wire-turn (turn)
   (let* ((turn (coerce-turn turn))
@@ -152,13 +215,42 @@
 (defun %extra (settings)
   (and settings (llm-settings-extra settings)))
 
+(defun %wire-name (key)
+  (substitute #\_ #\- (string-downcase (string key))))
+
 (defun %extra-get (extra key)
-  (cond
-    ((null extra) nil)
-    ((hash-table-p extra) (or (gethash key extra)
-                              (gethash (string-downcase (symbol-name key)) extra)))
-    ((and (consp extra) (keywordp (car extra))) (getf extra key))
-    (t nil)))
+  "KEY (a keyword) in EXTRA, a plist or hash table keyed by the keyword or
+its wire name (:top-k or \"top_k\")."
+  (let ((wire (%wire-name key)))
+    (cond
+      ((null extra) nil)
+      ((hash-table-p extra) (or (gethash key extra)
+                                (gethash wire extra)
+                                (gethash (string-downcase (symbol-name key)) extra)))
+      ((consp extra)
+       (loop for (k v) on extra by #'cddr
+             when (or (eq k key)
+                      (and (stringp k) (or (string= k wire) (string-equal k (string key)))))
+               return v))
+      (t nil))))
+
+(defparameter +extra-keys+
+  '(:top-k :min-p :repetition-penalty :min-tokens :guided-json :guided-regex
+    :guided-grammar :max-tokens)
+  "Extras this backend reads itself.")
+
+(defun %passthrough-extras (extra)
+  "EXTRA's string keys that this backend does not read, as (wire . value):
+they go into the request body as written (chat_template_kwargs,
+presence_penalty, seed, ...), as the OpenAI-compatible backends do."
+  (let ((known (mapcar #'%wire-name +extra-keys+))
+        (out '()))
+    (flet ((consider (k v)
+             (when (and (stringp k) (not (member k known :test #'string=)))
+               (push (cons k v) out))))
+      (cond ((hash-table-p extra) (maphash #'consider extra))
+            ((consp extra) (loop for (k v) on extra by #'cddr do (consider k v)))))
+    (nreverse out)))
 
 (defun %schema-name (schema)
   (cond
@@ -181,9 +273,10 @@
   (let* ((settings (coerce-settings settings))
          (extra (%extra settings))
          (body (%ht "model" (or model (backend-model backend) "vllm")
-                    "messages" (map 'vector #'%wire-turn (coerce-turns turns))
+                    "messages" (coerce (mapcan #'%wire-turns (coerce-turns turns)) 'vector)
                     "temperature" (and settings (llm-settings-temperature settings))
-                    "max_tokens" (and settings (llm-settings-max-tokens settings))
+                    "max_tokens" (or (and settings (llm-settings-max-tokens settings))
+                                     (%extra-get extra :max-tokens))
                     "stop" (and settings (llm-settings-stop settings))
                     "top_p" (and settings (llm-settings-top-p settings))
                     "top_k" (%extra-get extra :top-k)
@@ -206,6 +299,9 @@
                     (:guided-grammar . "guided_grammar")))
       (let ((v (%extra-get extra (car pair))))
         (when v (setf (gethash (cdr pair) body) v))))
+    (loop for (k . v) in (%passthrough-extras extra)
+          unless (or (eq v :null) (nth-value 1 (gethash k body)))
+            do (setf (gethash k body) v))
     body))
 
 (defun %finish-reason (raw)
@@ -257,11 +353,12 @@
 (defmethod generate ((backend vllm-cpp-backend) turns &key model settings
                      tools tool-choice output)
   (declare (ignore output))
-  (let* ((engine (ensure-vllm-cpp-engine backend))
-         (body (%chat-body backend turns :model model :settings settings
-                           :tools tools :tool-choice tool-choice))
-         (json (funcall *chat-fn* engine (stack-json:encode body))))
-    (%parse-chat json (or model (backend-model backend)))))
+  (%with-engine-lock (backend)
+    (let* ((engine (ensure-vllm-cpp-engine backend))
+           (body (%chat-body backend turns :model model :settings settings
+                             :tools tools :tool-choice tool-choice))
+           (json (funcall *chat-fn* engine (stack-json:encode body))))
+      (%parse-chat json (or model (backend-model backend))))))
 
 (defun %ensure-tool-acc (table index)
   (or (gethash index table)
@@ -286,7 +383,7 @@
   (mapcar (lambda (k)
             (let ((acc (gethash k table)))
               (make-llm-tool-call-part
-               :id (getf acc :id)
+               :id (or (getf acc :id) (%fresh-tool-call-id))
                :name (or (getf acc :name) "")
                :arguments (or (getf acc :arguments) ""))))
           (sort (loop for k being the hash-keys of table collect k) #'<)))
@@ -294,9 +391,15 @@
 (defmethod stream-generate ((backend vllm-cpp-backend) turns &key model
                             settings tools tool-choice on-part output)
   (declare (ignore output))
+  (%with-engine-lock (backend)
   (let* ((engine (ensure-vllm-cpp-engine backend))
-         (body (%chat-body backend turns :model model :settings settings
-                           :tools tools :tool-choice tool-choice))
+         (body (let ((b (%chat-body backend turns :model model :settings settings
+                                    :tools tools :tool-choice tool-choice)))
+                 ;; vllm.cpp refuses stream_options unless the body says stream.
+                 (setf (gethash "stream" b) t)
+                 (unless (gethash "stream_options" b)
+                   (setf (gethash "stream_options" b) (%ht "include_usage" t)))
+                 b))
          (text (make-string-output-stream))
          (thinking (make-string-output-stream))
          (tool-acc (make-hash-table :test 'eql))
@@ -358,7 +461,7 @@
                       calls)
        :model (or seen-model model (backend-model backend))
        :finish-reason (if calls :tool-use (or finish :stop))
-       :usage usage))))
+       :usage usage)))))
 
 (defmethod list-models ((backend vllm-cpp-backend) &key)
   (list (make-llm-model-info
@@ -381,6 +484,7 @@
     (error 'llm-unsupported
            :message (format nil "vllm.cpp embeddings are float-only, got ~s"
                             encoding-format)))
+  (%with-engine-lock (backend)
   (let* ((texts (coerce-embed-inputs inputs))
          (engine (ensure-vllm-cpp-engine backend)))
     (multiple-value-bind (vecs dim tokens)
@@ -392,4 +496,4 @@
                                   :vector (%slice-embedding v dimensions)
                                   :index i))
        :model (or model (backend-model backend))
-       :usage (make-llm-usage :input-tokens tokens :total-tokens tokens)))))
+       :usage (make-llm-usage :input-tokens tokens :total-tokens tokens))))))
