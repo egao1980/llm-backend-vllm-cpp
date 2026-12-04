@@ -214,3 +214,130 @@
                  "Reply with the single word pong and nothing else."
                  :settings '(:temperature 0 :max-tokens 32))))
          (ok (plusp (length (or (llm-protocol:llm-response-text r) "")))))))))
+
+;;; 0.4.0: what an agent loop needs (cl-stack-code's vllm-cpp provider).
+
+(defun %capture-body (box)
+  (lambda (engine json)
+    (setf (car box) (stack-json:decode json))
+    (%fake-chat engine json)))
+
+(deftest extras-by-wire-name-and-passthrough
+  (let ((box (list nil))
+        (kwargs (%ht "enable_thinking" :false)))
+    (%with-fake
+      (let ((llm-backend-vllm-cpp:*chat-fn* (%capture-body box)))
+        (llm-protocol:generate
+         (%backend) "hi"
+         :settings (llm-protocol:make-llm-settings
+                    :extra (list "top_k" 20 "max_tokens" 64
+                                 "chat_template_kwargs" kwargs
+                                 "presence_penalty" 1.5)))
+        (let ((body (car box)))
+          (ok (= 20 (gethash "top_k" body)))
+          (ok (= 64 (gethash "max_tokens" body)) "max_tokens from extra")
+          (ok (hash-table-p (gethash "chat_template_kwargs" body))
+              "unknown wire-name extras go into the body")
+          (ok (= 1.5 (gethash "presence_penalty" body))))))))
+
+(deftest several-tool-results-become-several-messages
+  (let ((box (list nil)))
+    (%with-fake
+      (let ((llm-backend-vllm-cpp:*chat-fn* (%capture-body box)))
+        (llm-protocol:generate
+         (%backend)
+         (list (llm-protocol:user-turn "read both")
+               (llm-protocol:make-llm-turn
+                :role :assistant
+                :parts (list (llm-protocol:make-llm-tool-call-part
+                              :id "c1" :name "read" :arguments "{\"path\":\"a\"}")
+                             (llm-protocol:make-llm-tool-call-part
+                              :id "c2" :name "read" :arguments "{\"path\":\"b\"}")))
+               (llm-protocol:make-llm-turn
+                :role :tool
+                :parts (list (llm-protocol:make-llm-tool-result-part
+                              :id "c1" :name "read" :content "A")
+                             (llm-protocol:make-llm-tool-result-part
+                              :id "c2" :name "read" :content "B")))))
+        (let* ((msgs (coerce (gethash "messages" (car box)) 'list))
+               (tools (remove-if-not (lambda (m) (equal "tool" (gethash "role" m))) msgs)))
+          (ok (= 4 (length msgs)))
+          (ok (equal '("c1" "c2") (mapcar (lambda (m) (gethash "tool_call_id" m)) tools)))
+          (ok (equal '("A" "B") (mapcar (lambda (m) (gethash "content" m)) tools)))
+          (ok (= 2 (length (gethash "tool_calls" (second msgs))))))))))
+
+(defun %fake-stream-two-calls (engine request-json on-delta)
+  (declare (ignore engine))
+  (let ((body (stack-json:decode request-json)))
+    (assert (gethash "include_usage" (gethash "stream_options" body))))
+  (flet ((chunk (h) (funcall on-delta (stack-json:encode h) nil)))
+    (chunk (%ht "choices" (vector (%ht "delta" (%ht "tool_calls"
+                                                    (vector (%ht "index" 0 "function" (%ht "name" "read" "arguments" "{\"path\":"))))))))
+    (chunk (%ht "choices" (vector (%ht "delta" (%ht "tool_calls"
+                                                    (vector (%ht "index" 1 "function" (%ht "name" "bash" "arguments" "{}"))))))))
+    (chunk (%ht "choices" (vector (%ht "delta" (%ht "tool_calls"
+                                                    (vector (%ht "index" 0 "function" (%ht "arguments" "\"a\"}"))))))))
+    (chunk (%ht "choices" (vector (%ht "finish_reason" "tool_calls" "delta" (%ht)))
+                "usage" (%ht "prompt_tokens" 10 "completion_tokens" 4 "total_tokens" 14))))
+  (funcall on-delta "" t))
+
+(deftest stream-two-tool-calls-with-usage
+  (let ((llm-backend-vllm-cpp:*chat-stream-fn* #'%fake-stream-two-calls))
+    (let* ((r (llm-protocol:stream-generate
+               (%backend) "go"
+               :tools (list (llm-protocol:make-llm-tool :name "read")
+                            (llm-protocol:make-llm-tool :name "bash"))))
+           (calls (llm-protocol:llm-response-tool-calls r)))
+      (ok (= 2 (length calls)))
+      (ok (equal '("read" "bash") (mapcar #'llm-protocol:llm-tool-call-part-name calls)))
+      (ok (equal "{\"path\":\"a\"}" (llm-protocol:llm-tool-call-part-arguments (first calls))))
+      (ok (every #'llm-protocol:llm-tool-call-part-id calls) "ids even when the engine sends none")
+      (ok (string/= (llm-protocol:llm-tool-call-part-id (first calls))
+                    (llm-protocol:llm-tool-call-part-id (second calls))))
+      (ok (= 14 (llm-protocol:llm-usage-total-tokens (llm-protocol:llm-response-usage r)))))))
+
+(deftest load-options
+  (let ((b (llm-backend-vllm-cpp:make-vllm-cpp-backend
+            :model-path "/m" :max-model-len 16384 :num-blocks 513 :tool-parser "qwen3_coder")))
+    (ok (equal '(:max-model-len 16384 :num-blocks 513 :tool-parser "qwen3_coder")
+               (llm-backend-vllm-cpp:vllm-cpp-load-options b)))
+    (ok (null (llm-backend-vllm-cpp:vllm-cpp-load-options
+               (llm-backend-vllm-cpp:make-vllm-cpp-backend :model-path "/m"))))))
+
+(deftest live-agent-turns
+  (let ((live (uiop:getenv "VLLM_CPP_LIVE"))
+        (path (uiop:getenv "VLLM_MODEL_PATH")))
+    (cond
+      ((or (null live) (zerop (length live)))
+       (skip "set VLLM_CPP_LIVE=1 for a live vllm.cpp call"))
+      ((or (null path) (zerop (length path)))
+       (skip "set VLLM_MODEL_PATH"))
+      ((not (vllm-cpp:vllm-available-p))
+       (skip "libvllm not present"))
+      (t
+       (let ((b (llm-backend-vllm-cpp:make-vllm-cpp-backend :max-model-len 4000)))
+         (unwind-protect
+              (let* ((tools (list (llm-protocol:make-llm-tool
+                                   :name "read_file" :description "Read a file."
+                                   :parameters (stack-json:decode
+                                                "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}"))))
+                     (r (llm-protocol:stream-generate
+                         b (list (llm-protocol:user-turn "Read the file notes.txt."))
+                         :tools tools :settings '(:temperature 0 :max-tokens 200)))
+                     (call (first (llm-protocol:llm-response-tool-calls r))))
+                (ok call "a tool call")
+                (when call
+                  (let ((r2 (llm-protocol:stream-generate
+                             b (list (llm-protocol:user-turn "Read the file notes.txt.")
+                                     (llm-protocol:make-llm-turn :role :assistant
+                                                                 :parts (llm-protocol:llm-response-parts r))
+                                     (llm-protocol:make-llm-turn
+                                      :role :tool
+                                      :parts (list (llm-protocol:make-llm-tool-result-part
+                                                    :id (llm-protocol:llm-tool-call-part-id call)
+                                                    :name "read_file"
+                                                    :content "The answer is 42."))))
+                             :tools tools :settings '(:temperature 0 :max-tokens 200))))
+                    (ok (search "42" (or (llm-protocol:llm-response-text r2) ""))
+                        "the second turn sees the tool result"))))
+           (llm-backend-vllm-cpp:close-vllm-cpp-backend b)))))))

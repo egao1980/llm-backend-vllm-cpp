@@ -1,9 +1,14 @@
 (defsystem "llm-backend-vllm-cpp"
-  :version "0.3.2"
+  :version "0.4.0"
   :description "llm-protocol backend over vllm-cpp (mudler/vllm.cpp C ABI)"
   :author "egao1980"
   :license "MIT"
-  :depends-on ("llm-protocol" (:version "vllm-cpp" "0.2.2") "json-protocol" "json-backend-jzon")
+  :depends-on ("llm-protocol"
+               ;; 0.2.3: the KV pool keys of load-engine (vllm-cpp#20)
+               (:version "vllm-cpp" "0.2.3")
+               "json-protocol" "json-backend-jzon"
+               ;; 0.4.0: one call at a time on the engine
+               "bordeaux-threads")
   :properties
   (:cl-repo
    ;; llm-protocol/capability is a secondary system in the llm-protocol

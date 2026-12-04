@@ -9,6 +9,7 @@
            #:vllm-cpp-engine
            #:ensure-vllm-cpp-engine
            #:close-vllm-cpp-backend
+           #:vllm-cpp-load-options
            #:*chat-fn*
            #:*chat-stream-fn*
            #:*embed-fn*))
