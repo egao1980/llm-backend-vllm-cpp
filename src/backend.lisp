@@ -395,6 +395,8 @@ presence_penalty, seed, ...), as the OpenAI-compatible backends do."
   (let* ((engine (ensure-vllm-cpp-engine backend))
          (body (let ((b (%chat-body backend turns :model model :settings settings
                                     :tools tools :tool-choice tool-choice)))
+                 ;; vllm.cpp refuses stream_options unless the body says stream.
+                 (setf (gethash "stream" b) t)
                  (unless (gethash "stream_options" b)
                    (setf (gethash "stream_options" b) (%ht "include_usage" t)))
                  b))

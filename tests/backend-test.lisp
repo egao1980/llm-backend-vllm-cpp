@@ -7,6 +7,13 @@
             do (setf (gethash k h) v))
     h))
 
+(defun %thinking-off ()
+  "chat_template_kwargs with enable_thinking false (stack-json writes NIL
+as false)."
+  (let ((h (make-hash-table :test 'equal)))
+    (setf (gethash "enable_thinking" h) nil)
+    h))
+
 (defun %fake-chat (engine request-json)
   (declare (ignore engine))
   (let* ((body (stack-json:decode request-json))
@@ -212,7 +219,11 @@
        (let ((r (llm-protocol:generate
                  (llm-backend-vllm-cpp:make-vllm-cpp-backend)
                  "Reply with the single word pong and nothing else."
-                 :settings '(:temperature 0 :max-tokens 32))))
+                 ;; Thinking off: a reasoning model would spend 32 tokens thinking.
+                 :settings (llm-protocol:make-llm-settings
+                            :temperature 0 :max-tokens 32
+                            :extra (list "chat_template_kwargs"
+                                         (%thinking-off))))))
          (ok (plusp (length (or (llm-protocol:llm-response-text r) "")))))))))
 
 ;;; 0.4.0: what an agent loop needs (cl-stack-code's vllm-cpp provider).
@@ -224,7 +235,7 @@
 
 (deftest extras-by-wire-name-and-passthrough
   (let ((box (list nil))
-        (kwargs (%ht "enable_thinking" :false)))
+        (kwargs (%thinking-off)))
     (%with-fake
       (let ((llm-backend-vllm-cpp:*chat-fn* (%capture-body box)))
         (llm-protocol:generate
