@@ -1,11 +1,12 @@
 (defsystem "llm-backend-vllm-cpp"
-  :version "0.4.0"
-  :description "llm-protocol backend over vllm-cpp (mudler/vllm.cpp C ABI)"
+  :version "0.4.1"
+  :description "llm-protocol backend over vllm-cpp (localai-org/vllm.cpp C ABI)"
   :author "egao1980"
   :license "MIT"
   :depends-on ("llm-protocol"
-               ;; 0.2.3: the KV pool keys of load-engine (vllm-cpp#20)
-               (:version "vllm-cpp" "0.2.3")
+               ;; 0.2.4: eos from tokenizer_config.json, so a Qwen tool-call
+               ;; turn stops (vllm.cpp#3363); 0.2.3: the KV pool keys (#20)
+               (:version "vllm-cpp" "0.2.4")
                "json-protocol" "json-backend-jzon"
                ;; 0.4.0: one call at a time on the engine
                "bordeaux-threads")
