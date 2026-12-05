@@ -1,6 +1,6 @@
 # llm-backend-vllm-cpp
 
-[`llm-protocol`](https://github.com/egao1980/llm-protocol) backend over native [`vllm-cpp`](https://github.com/egao1980/vllm-cpp) (`mudler/vllm.cpp` C ABI). Not HTTP.
+[`llm-protocol`](https://github.com/egao1980/llm-protocol) backend over native [`vllm-cpp`](https://github.com/egao1980/vllm-cpp) (`localai-org/vllm.cpp` C ABI). Not HTTP.
 
 Renamed from `llm-protocol-vllm-cpp` — product backends use `*-backend-*`.
 
@@ -24,6 +24,7 @@ The published **linux/amd64** `vllm-cpp` overlay **is CUDA**. `make-vllm-cpp-bac
 - **Extras.** `llm-settings-extra` keys are read as keywords or wire names (`:top-k` / `"top_k"`, `"max_tokens"`); any other wire-name key (`"chat_template_kwargs"`, `"presence_penalty"`, `"seed"`, ...) goes into the request body as written.
 - **Tool calls.** vllm.cpp streams several calls in one reply; each becomes an `llm-tool-call-part` (an id is made when the engine sends none). A `:tool` turn with several results sends one `tool` message per result.
 - **Usage.** Streams ask for `stream_options.include_usage`.
+- **Tool turns end (0.4.1).** Needs vllm-cpp 0.2.4: before it, Qwen's eos resolved to -1, so the tool-call grammar could not stop and a turn repeated its call until `max_tokens`.
 - **One call at a time.** A backend holds a lock around loading, chat, embedding and closing, so threads may share one.
 
 Part of [cl-stack](https://github.com/egao1980/cl-stack) ([#195](https://github.com/egao1980/cl-stack/issues/195)).
