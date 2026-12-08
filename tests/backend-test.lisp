@@ -352,3 +352,92 @@ as false)."
                     (ok (search "42" (or (llm-protocol:llm-response-text r2) ""))
                         "the second turn sees the tool result"))))
            (llm-backend-vllm-cpp:close-vllm-cpp-backend b)))))))
+
+;;; #12: a call cut off by finish_reason "length" is not passed on.
+
+(defun %fake-stream-cut-call (engine request-json on-delta)
+  (declare (ignore engine request-json))
+  (flet ((tc (index &rest kvs)
+           (funcall on-delta
+                    (stack-json:encode
+                     (%ht "choices"
+                          (vector (%ht "delta" (%ht "tool_calls"
+                                                    (vector (apply #'%ht "index" index kvs)))))))
+                    nil)))
+    (tc 0 "id" "c0" "function" (%ht "name" "read" "arguments" "{\"file_path\":"))
+    (tc 0 "function" (%ht "arguments" "\"NOTE.txt\"}"))
+    (tc 1 "id" "c1" "function" (%ht "name" "read" "arguments" "{\"file_pa"))
+    (funcall on-delta
+             (stack-json:encode
+              (%ht "choices" (vector (%ht "delta" (%ht) "finish_reason" "length"))))
+             nil)
+    (funcall on-delta "" t)))
+
+(deftest stream-drops-a-call-cut-off-by-length
+  (let ((llm-backend-vllm-cpp:*chat-stream-fn* #'%fake-stream-cut-call)
+        (seen '()))
+    (let* ((r (llm-protocol:stream-generate
+               (%backend) "go"
+               :tools (list (llm-protocol:make-llm-tool :name "read"))
+               :on-part (lambda (p) (push p seen))))
+           (calls (llm-protocol:llm-response-tool-calls r)))
+      (ok (= 1 (length calls)) "the complete call stays")
+      (ok (equal "{\"file_path\":\"NOTE.txt\"}"
+                 (llm-protocol:llm-tool-call-part-arguments (first calls))))
+      (ok (= 1 (count-if #'llm-protocol:llm-tool-call-part-p seen))
+          "on-part never sees the cut call"))))
+
+(defun %fake-stream-only-cut-call (engine request-json on-delta)
+  (declare (ignore engine request-json))
+  (funcall on-delta
+           (stack-json:encode
+            (%ht "choices"
+                 (vector (%ht "delta" (%ht "tool_calls"
+                                           (vector (%ht "index" 0 "id" "c0"
+                                                        "function" (%ht "name" "read"
+                                                                        "arguments" "{\"fi"))))
+                              "finish_reason" "length"))))
+           nil)
+  (funcall on-delta "" t))
+
+(deftest stream-only-cut-call-finishes-with-length
+  (let ((llm-backend-vllm-cpp:*chat-stream-fn* #'%fake-stream-only-cut-call))
+    (let ((r (llm-protocol:stream-generate
+              (%backend) "go" :tools (list (llm-protocol:make-llm-tool :name "read")))))
+      (ok (null (llm-protocol:llm-response-tool-calls r)))
+      (ok (eq :length (llm-protocol:llm-response-finish-reason r))))))
+
+(deftest generate-drops-a-call-cut-off-by-length
+  (let ((llm-backend-vllm-cpp:*chat-fn*
+          (lambda (engine request-json)
+            (declare (ignore engine request-json))
+            (stack-json:encode
+             (%ht "choices"
+                  (vector (%ht "finish_reason" "length"
+                               "message"
+                               (%ht "role" "assistant"
+                                    "tool_calls"
+                                    (vector (%ht "id" "a" "type" "function"
+                                                 "function" (%ht "name" "read"
+                                                                 "arguments" "{}"))
+                                            (%ht "id" "b" "type" "function"
+                                                 "function" (%ht "name" "read"
+                                                                 "arguments" "{\"x")))))))))))
+    (let ((r (llm-protocol:generate
+              (%backend) "go" :tools (list (llm-protocol:make-llm-tool :name "read")))))
+      (ok (equal '("a") (mapcar #'llm-protocol:llm-tool-call-part-id
+                                (llm-protocol:llm-response-tool-calls r)))))))
+
+;;; #11: the context window is the engine's max_model_len.
+
+(deftest context-window-is-max-model-len
+  (ok (eql 7168 (llm-protocol:context-window
+                 (llm-backend-vllm-cpp:make-vllm-cpp-backend :model-path "/m" :max-model-len 7168)
+                 nil)))
+  (ok (eql 7168 (llm-protocol:context-window
+                 (llm-backend-vllm-cpp:make-vllm-cpp-backend :model-path "/m" :max-model-len 7168)
+                 "/m")))
+  (ok (null (llm-protocol:context-window
+             (llm-backend-vllm-cpp:make-vllm-cpp-backend :model-path "/m")
+             nil))
+      "unknown when the engine sized it from the KV pool"))

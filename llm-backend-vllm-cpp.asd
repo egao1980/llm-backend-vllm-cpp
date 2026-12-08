@@ -1,5 +1,5 @@
 (defsystem "llm-backend-vllm-cpp"
-  :version "0.4.1"
+  :version "0.4.2"
   :description "llm-protocol backend over vllm-cpp (localai-org/vllm.cpp C ABI)"
   :author "egao1980"
   :license "MIT"

@@ -327,6 +327,21 @@ presence_penalty, seed, ...), as the OpenAI-compatible backends do."
     ((stringp x) x)
     (t (princ-to-string x))))
 
+(defun %complete-call-p (call)
+  "True when CALL's arguments are a JSON value (empty arguments count as {})."
+  (let ((args (llm-tool-call-part-arguments call)))
+    (or (not (stringp args))
+        (zerop (length (string-trim '(#\Space #\Tab #\Newline #\Return) args)))
+        (handler-case (progn (stack-json:decode args) t)
+          (error () nil)))))
+
+(defun %drop-cut-calls (calls finish)
+  "CALLS without the ones FINISH :LENGTH cut off: their arguments are not
+JSON, so running or replaying them fails (#12)."
+  (if (eq finish :length)
+      (remove-if-not #'%complete-call-p calls)
+      calls))
+
 (defun %parse-chat (json requested-model)
   (let* ((obj (if (hash-table-p json) json (stack-json:decode json)))
          (choice (let ((cs (and (hash-table-p obj) (gethash "choices" obj))))
@@ -337,17 +352,19 @@ presence_penalty, seed, ...), as the OpenAI-compatible backends do."
          (thinking (and msg (or (gethash "reasoning_content" msg)
                                 (gethash "reasoning" msg)
                                 (gethash "thinking" msg))))
+         (finish (%finish-reason (and choice (gethash "finish_reason" choice))))
          (parts (append
                  (and thinking (not (eq thinking :null))
                       (list (make-llm-thinking-part :text (%str thinking))))
                  (and content (not (eq content :null)) (plusp (length (%str content)))
                       (list (make-llm-text-part :text (%str content))))
-                 (mapcar #'llm-protocol::%coerce-tool-call-part
-                         (llm-protocol::%as-list tcs)))))
+                 (%drop-cut-calls (mapcar #'llm-protocol::%coerce-tool-call-part
+                                          (llm-protocol::%as-list tcs))
+                                  finish))))
     (make-llm-response
      :parts parts
      :model (or (and (hash-table-p obj) (gethash "model" obj)) requested-model)
-     :finish-reason (%finish-reason (and choice (gethash "finish_reason" choice)))
+     :finish-reason finish
      :usage (%usage (and (hash-table-p obj) (gethash "usage" obj))))))
 
 (defmethod generate ((backend vllm-cpp-backend) turns &key model settings
@@ -450,7 +467,7 @@ presence_penalty, seed, ...), as the OpenAI-compatible backends do."
                t))
     (let* ((think-s (get-output-stream-string thinking))
            (text-s (get-output-stream-string text))
-           (calls (%tool-acc-parts tool-acc)))
+           (calls (%drop-cut-calls (%tool-acc-parts tool-acc) finish)))
       (dolist (call calls)
         (when on-part (funcall on-part call)))
       (make-llm-response
@@ -462,6 +479,13 @@ presence_penalty, seed, ...), as the OpenAI-compatible backends do."
        :model (or seen-model model (backend-model backend))
        :finish-reason (if calls :tool-use (or finish :stop))
        :usage usage)))))
+
+(defmethod context-window ((backend vllm-cpp-backend) model)
+  "The engine's max_model_len when the backend was made with :MAX-MODEL-LEN,
+else the protocol's lookup (catalog, model info), else NIL: an engine that
+sized max_model_len from its KV pool has no getter for it yet (ABI v30, #11)."
+  (or (getf (vllm-cpp-load-options backend) :max-model-len)
+      (call-next-method)))
 
 (defmethod list-models ((backend vllm-cpp-backend) &key)
   (list (make-llm-model-info
